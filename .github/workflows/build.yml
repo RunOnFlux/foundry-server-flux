@@ -19,6 +19,11 @@ on:
     - cron: '0 6 * * 1'
   workflow_dispatch:
 
+# One run per ref at a time, and a run is never cancelled half way through a push of tags.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   IMAGE_NAME: runonflux/foundry-server-flux
 
@@ -33,9 +38,9 @@ jobs:
           for f in scripts/*.sh tests/*.sh tests/image/*.sh; do bash -n "$f"; done
           python3 -m py_compile scripts/fluxfoundry.py
 
-      # Pinned, so "shellcheck is clean on my machine" means the same thing here.
+      # Pinned to a version (v0.11.0), so "shellcheck is clean on my machine" means the same thing here.
       - name: Shellcheck
-        run: docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -x scripts/*.sh tests/*.sh tests/image/*.sh .github/ci/*.sh
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 -x scripts/*.sh tests/*.sh tests/image/*.sh .github/ci/*.sh
 
       - name: Unit tests
         run: ./tests/test-flux.sh
@@ -70,7 +75,7 @@ jobs:
     needs: [test, check]
     # A pull request gets the tests and nothing else: it must not publish. A scheduled run with
     # nothing new stops at the check.
-    if: github.event_name != 'pull_request' && needs.check.outputs.build == 'true'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

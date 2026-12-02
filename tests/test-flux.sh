@@ -506,5 +506,36 @@ check "log players: a new generation starts from zero" "0" "$(printf '%s\n' 'Ded
 check "log players: not up yet is unknown" "None" "$(printf '%s\n' 'Loading (3/20)' >"${tmp}/g4.log"; logcount "${tmp}/g4.log")"
 check "log players: no log is unknown" "None" "$(logcount "${tmp}/nope.log")"
 
+# --- Found by the check of the published image (2026-12-02) -------------------------------------------------
+check "a text longer than its limit is refused, not cut short" "False" "$(fnd set-settings "{\"server_password\":\"$(printf 'x%.0s' $(seq 1 41))\"}" | jget ok)"
+check "a password with a space at the end is refused (it would be saved without it)" "False" "$(fnd set-settings '{"server_password":"abc "}' | jget ok)"
+check "a name over 100 characters is refused" "False" "$(fnd set-settings "{\"server_name\":\"$(printf 'n%.0s' $(seq 1 101))\"}" | jget ok)"
+check "a refused env password never reaches the log" "0" "$(fnd FOUNDRY_PASSWORD='secret=Bad1' apply 2>&1 | grep -c 'secret=Bad1')"
+check "and the refusal is still said" "1" "$(fnd FOUNDRY_PASSWORD='secret=Bad2' apply 2>&1 | grep -c 'FOUNDRY_PASSWORD=(hidden)')"
+python3 - "${tmp}/big.log" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("Dedicated server is now running!\nNew client connected (id: 7)\n")
+    f.write("noise line of the game log\n" * 200000)
+PY
+check "log players: the session's ready line can be further back than 4 MB" "1" "$(logcount "${tmp}/big.log")"
+mkdir -p "${w}/Alpha"; head -c 4000 /dev/zero >"${w}/Alpha/_autosave_0"
+check "export-save finds the world whatever the case" "True" "$(fnd export-save alpha "${data}/flux/exports/a.zip" | jget ok)"
+python3 - "${data}/flux/uploads/readme.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("readme.txt", "x" * 5000)
+    z.writestr("World/_autosave_0", "x" * 4000)
+    z.writestr("World/_autosave_1", "x" * 4000)
+PY
+check "import-save picks the folder with the autosaves, not a readme beside it" "2" "$(fnd import-save "${data}/flux/uploads/readme.zip" ReadmeWorld | jget files)"
+before="$(fnd backups | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["backups"]))')"
+for i in 1 2 3; do fnd backup "same second $i" force >/dev/null 2>&1 & done
+wait
+check "backups made in the same second all succeed, none overwritten" "$((before + 3))" "$(fnd backups | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["backups"]))')"
+check "no part file is left behind" "0" "$(find "${data}/flux/backups" -name '*.part' | wc -l)"
+deep="$(python3 -c "print('['*100000)")"
+check "a hostile JSON is a JSON refusal, not a traceback" "False" "$(fnd set-settings "${deep}" | jget ok)"
+
 printf '\n%d passed, %d failed\n' "${pass}" "${fail}"
 [ "${fail}" = "0" ]

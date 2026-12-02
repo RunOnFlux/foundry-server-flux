@@ -18,7 +18,7 @@ Third-party images (luxusburg/docker-foundry, citizenbilly) were reference only,
 ./tests/test-flux.sh                                   # unit tests (flux-lib.sh, fluxfoundry.py)
 docker build --build-arg FLUX_IMAGE_VERSION=1.0.0 -t foundry-server-flux:local .
 ./tests/test-image.sh foundry-server-flux:local        # the scripts INSIDE the image, stand-in steamcmd + server
-docker run --rm -v "$PWD:/m" -w /m koalaman/shellcheck:stable -x scripts/*.sh tests/*.sh tests/image/*.sh .github/ci/*.sh
+docker run --rm -v "$PWD:/m" -w /m koalaman/shellcheck:v0.11.0 -x scripts/*.sh tests/*.sh tests/image/*.sh .github/ci/*.sh
 ```
 
 A change to what the image does bumps `VERSION` and adds a line under "Versions" in the README (a version tag
@@ -72,6 +72,12 @@ A real-game test (~3.3 GB RAM idle) needs the install volume: see README "Measur
   one world folder (it would flatten them into one mixed world). The supervisor sets state `stopped` at container start
   so a container that died while `updating` still gets a new generation. A branch chosen during the Steam download keeps
   its restart marker (the install in progress is the old branch). Found by the independent check on 2026-12-02.
+- **A Wine prefix cut short by a stop is broken for good** (a `drive_c` and a 19 KB `system.reg`): the server then logs
+  Steam certificate failures several times a second and never connects to Steam's backend. `ensure_prefix` trusts only
+  the `.flux-prefix-ok` marker (or a full-size `system.reg`) and runs `wineboot` in the background so a stop is handled
+  at once. **A restore never brings back `branch.json`**: the backup "before switching branch X to Y" is taken after Y
+  was written. **Passwords never go in a log**, and no text is silently cut or stripped. Found by the check of the
+  published 1.0.0 image on 2026-12-02.
 - **A2S answers only when `server_is_public` is true.** A private server's players come from the game log
   (`log_player_count`); names exist only with A2S.
 - **The game's log lines end with `\r\n`** (Wine). Strip the `\r` before parsing a value out of a line

@@ -126,14 +126,36 @@ ensure_display() {
   kill -0 "${xvfb_pid}" 2>/dev/null
 }
 
-# The Wine prefix, on the install volume (local to the node, made again on a new one).
+# The Wine prefix, on the install volume (local to the node, made again on a new one). A prefix a stop cut short
+# (`system.reg` of 19 KB, not 3.5 MB) has a drive_c and used to be accepted for ever: the server then never
+# reached Steam's backend and logged certificate failures several times a second. So a prefix counts only with the
+# marker written after wineboot finished (or, for one made by 1.0.0, a full-size system.reg).
+prefix_complete() {
+  [ -f "${WINEPREFIX}/.flux-prefix-ok" ] && return 0
+  [ -d "${WINEPREFIX}/drive_c" ] && [ "$(stat -c %s "${WINEPREFIX}/system.reg" 2>/dev/null || echo 0)" -gt 1000000 ]
+}
+
 ensure_prefix() {
-  [ -d "${WINEPREFIX}/drive_c" ] && return 0
+  prefix_complete && return 0
+  if [ -e "${WINEPREFIX}" ]; then
+    flux_log "the Wine prefix is incomplete (a stop cut it short): making it again"
+    rm -rf "${WINEPREFIX}"
+  fi
   flux_log "creating the Wine prefix (once per node)"
   mkdir -p "${WINEPREFIX}"
-  DISPLAY="${FLUX_DISPLAY}" wineboot --init >/dev/null 2>&1
+  # In the background and waited for, so a stop (SIGTERM) is handled at once instead of after wineboot.
+  DISPLAY="${FLUX_DISPLAY}" wineboot --init >/dev/null 2>&1 &
+  local boot=$!
+  wait "${boot}"
+  if [ "${terminating}" = "1" ]; then
+    kill "${boot}" 2>/dev/null
+    wineserver -k 2>/dev/null
+    rm -rf "${WINEPREFIX}"
+    return 1
+  fi
   wineserver -w 2>/dev/null
-  [ -d "${WINEPREFIX}/drive_c" ]
+  [ -d "${WINEPREFIX}/drive_c" ] || return 1
+  : >"${WINEPREFIX}/.flux-prefix-ok"
 }
 
 update_server() {
@@ -414,6 +436,7 @@ start_generation() {
     return 1
   fi
   if ! ensure_prefix; then
+    [ "${terminating}" = "1" ] && return 2
     flux_log "ERROR the Wine prefix could not be created"
     return 1
   fi
@@ -533,6 +556,8 @@ wait_for_generation() {
 wait_for_fix() {
   local why
   why="$(grep -ah 'ERROR' /tmp/flux-apply.out 2>/dev/null | head -1 | sed 's/^# ERROR //')"
+  # An apply that died on a volume it cannot write says so on stderr, not in the output.
+  [ -n "${why}" ] || why="$(tail -1 /tmp/flux-apply.err 2>/dev/null | cut -c1-200)"
   foundry state needs-fix "${why:-The settings in the environment cannot be used}. Change it in the app's deployment settings; the server starts after a redeploy."
   flux_log "not restarting: ${why}. Waiting for a redeploy."
   while [ "${terminating}" = "0" ] && [ ! -f "${FLUX_RESTART_MARKER}" ]; do

@@ -155,4 +155,12 @@ stop budget, how a real client's co-op save imports (the file names of a manual 
 
 ## Versions
 
+- 1.0.1: a stop while the Wine prefix is being made no longer leaves a broken prefix (it is checked by a marker and
+  made again; the stop is handled at once); restoring a backup keeps the branch you chose now (it brings back worlds
+  and settings, not the branch); a password is never written to a log; a text over its limit, or a password with a
+  space at its ends, is refused instead of saved cut; players from the log are right when the log passed 4 MB; backups
+  in the same second no longer collide, a full or read-only data volume gives a clean message (and a restore that
+  cannot make its safety backup is not applied); world names are matched whatever the case in set-settings and
+  export-save; an import picks the folder that holds the `_autosave_N` files; CI pins shellcheck and only publishes
+  from main.
 - 1.0.0: first release.

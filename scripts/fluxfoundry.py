@@ -245,6 +245,13 @@ def coerce(rule, value):
         # `#`, accents and punctuation all pass. Refused here, so the panel says why instead of a silent default.
         if "=" in str(value):
             return None, "cannot contain the = character (the game's settings file cannot hold it)"
+        text = str(value)
+        # Never cut a value short and say ok: a join password of 50 characters would be saved as its first 40 and
+        # nobody could join with the one they typed. Refuse, so the panel says the limit.
+        if len(text) > arg:
+            return None, f"must be at most {arg} characters"
+        if rule is RULES["server_password"] and text != text.strip():
+            return None, "cannot start or end with a space"
         return clean_text(value, arg), None
     if kind == "world":
         v = str(value).strip()
@@ -478,7 +485,10 @@ def apply_env(settings, notes):
             continue
         value, why = coerce(RULES[key], raw)
         if why:
-            notes.append(f"WARN {name}={raw!r}: {key} {why}; kept {settings.get(key, SETTING_DEFAULTS[key])!r}")
+            # A password never goes in a log, the refused one or the one that stays.
+            secret = key == "server_password"
+            notes.append(f"WARN {name}={'(hidden)' if secret else repr(raw)}: {key} {why}; kept "
+                         f"{'(hidden)' if secret else repr(settings.get(key, SETTING_DEFAULTS[key]))}")
         else:
             settings[key] = value
             shown = "(set)" if key == "server_password" else value
@@ -548,7 +558,7 @@ def wine_path(path):
 
 
 def world_has_saves(name):
-    d = world_dir(name)
+    d = world_dir(existing_world(name) or name)  # names are not case sensitive: `alpha` is the folder `Alpha`
     try:
         return any(os.path.isfile(os.path.join(d, f)) for f in os.listdir(d))
     except OSError:
@@ -756,32 +766,56 @@ def _tail_text(path):
         return None
 
 
+def _since_ready(path, cap=64 * 1024 * 1024):
+    """(text from the LAST ready line, True), or (the whole file up to `cap`, False) when it has none, or
+    (None, False) when it cannot be read. Read backwards in chunks: a session's ready line can be further back
+    than any fixed tail (a live log grows to 50 MB), and a tail with no ready line must not be taken for 'this
+    session has none'."""
+    needle = READY_LINE.encode()
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            data = b""
+            while pos > 0 and len(data) < cap:
+                step = min(LOG_TAIL_BYTES, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + data
+                at = data.rfind(needle)
+                if at >= 0:
+                    return data[at:].decode("utf-8", "replace"), True
+            return data.decode("utf-8", "replace"), False
+    except OSError:
+        return None, False
+
+
 def log_player_count(path=None):
     """The players on, from the game's own log, for a server that does not answer A2S: the game only answers
     on its query port when server_is_public is true (measured 2026-12-01: private = silence, public = a
     reply). Client ids come from `New client connected (id: N)` and leave with `server_clientDisconnectCB,
     cID: N`, counted since the last ready line. None when there is no log or the server is not up yet.
     The supervisor caps the live log at 50 MB: it moves the last 5 MB to `<time>-server.log` and empties the
-    live one, in the middle of a session. When the live log then has no ready line, the newest of those files is
-    read before it, but only while the server is running (at a start the newest one is the PREVIOUS generation)."""
+    live one, in the middle of a session. When the WHOLE live log then has no ready line, the newest of those
+    files is read before it, but only while the server is running (at a start the newest one is the PREVIOUS
+    generation)."""
     path = path or GAME_LOG
-    text = _tail_text(path)
+    text, found = _since_ready(path)
     if text is None:
         return None
-    if text.rfind(READY_LINE) < 0 and load_state().get("state") == "running":
+    if not found and load_state().get("state") == "running":
         try:
             rotated = sorted(f for f in os.listdir(os.path.dirname(path)) if f.endswith("-server.log"))
         except OSError:
             rotated = []
         if rotated:
-            before = _tail_text(os.path.join(os.path.dirname(path), rotated[-1]))
-            if before is not None:
-                text = before + "\n" + text
-    start = text.rfind(READY_LINE)
-    if start < 0:
+            before, before_found = _since_ready(os.path.join(os.path.dirname(path), rotated[-1]))
+            if before is not None and before_found:
+                text, found = before + "\n" + text, True
+    if not found:
         return None
     on = set()
-    for line in text[start:].splitlines():
+    for line in text.splitlines():
         m = CONNECT_RE.search(line)
         if m:
             on.add(m.group(1))
@@ -846,7 +880,8 @@ def list_worlds():
 
 
 def active_world():
-    return effective(load_settings())["server_world_name"]
+    name = effective(load_settings())["server_world_name"]
+    return existing_world(name) or name  # the folder's own spelling
 
 
 def running_world():
@@ -1038,17 +1073,20 @@ def cmd_import_save(args):
             members = _safe_members(z)
             if not members:
                 raise ValueError("the archive is empty")
-            # The save files are the archive's files, flat or inside one folder (a co-op host's world folder):
-            # take the files of the shallowest level that has any, and no deeper.
-            depth = min(n.count("/") for _, n in members)
-            at_depth = [(i, n) for i, n in members if n.count("/") == depth]
-            # Two world folders side by side (a host's whole save folder) would be flattened into one mixed world:
-            # refuse, the owner imports one world at a time.
-            parents = {os.path.dirname(n) for i, n in at_depth if SAVE_FILE_RE.match(os.path.basename(n)) and i.file_size >= SAVE_MIN_BYTES}
-            if len(parents) > 1:
-                raise ValueError("the archive holds more than one world folder: import one world at a time (zip a single world's folder)")
-            chosen = [(i, os.path.basename(n)) for i, n in at_depth]
-            chosen = [(i, base) for i, base in chosen if SAVE_FILE_RE.match(base) and i.file_size >= SAVE_MIN_BYTES]
+            # The save files are the archive's files, flat or inside one folder (a co-op host's world folder). The
+            # folder is the one holding the game's own `_autosave_N` files (a readme next to the world folder, or a
+            # folder of notes, must not pick the folder), else the shallowest one with any save-like file. Two folders
+            # side by side (a host's whole save folder) would be flattened into one mixed world: refused.
+            cands = [(i, n) for i, n in members if SAVE_FILE_RE.match(os.path.basename(n)) and i.file_size >= SAVE_MIN_BYTES]
+            anchor = [c for c in cands if AUTOSAVE_RE.match(os.path.basename(c[1]))] or cands
+            chosen = []
+            if anchor:
+                depth = min(n.count("/") for _, n in anchor)
+                parents = {os.path.dirname(n) for _, n in anchor if n.count("/") == depth}
+                if len(parents) > 1:
+                    raise ValueError("the archive holds more than one world folder: import one world at a time (zip a single world's folder)")
+                parent = parents.pop()
+                chosen = [(i, os.path.basename(n)) for i, n in cands if os.path.dirname(n) == parent]
             if not chosen:
                 raise ValueError(f"no save file found: the archive must hold the save files of one world (each at least {SAVE_MIN_BYTES} bytes)")
             # The game loads the newest by modification time. The archive's own order is kept, but the times are
@@ -1082,6 +1120,7 @@ def cmd_export_save(args):
     if len(args) < 2:
         fail("usage: export-save <world> <out.zip>", 64)
     name = world_name(args[0])
+    name = (existing_world(name) or name) if name is not None else None
     if name is None or not os.path.isdir(world_dir(name)) or not world_files(name):
         fail("That world has no save.")
     dest = args[1]
@@ -1259,19 +1298,39 @@ def make_backup(why, force=False):
     rows = list_backups()
     if not force and rows and time.time() - rows[0]["time"] < min_age:
         return [f"# backup skipped: the newest is {int((time.time() - rows[0]['time']) / 60)} min old"]
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-foundry.tar.gz"
-    while os.path.exists(os.path.join(BACKUP_DIR, name)):
-        time.sleep(1)
-        name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-foundry.tar.gz"
-    path = os.path.join(BACKUP_DIR, name)
-    with tarfile.open(path + ".part", "w:gz") as t:
-        for full, arc in files:
-            t.add(full, arcname=arc)
-        for f in (SETTINGS_FILE, BRANCH_FILE):
-            if os.path.isfile(f):
-                t.add(f, arcname=f"flux/{os.path.basename(f)}")
-    os.replace(path + ".part", path)
+    # One part file per process: the supervisor's backupper and the panel's "Back up now" can run in the same second.
+    part = os.path.join(BACKUP_DIR, f".{os.getpid()}.part")
+    name = path = None
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        for old in os.listdir(BACKUP_DIR):  # a part file a killed process left behind
+            if old.endswith(".part"):
+                fp = os.path.join(BACKUP_DIR, old)
+                if time.time() - os.path.getmtime(fp) > 3600:
+                    os.remove(fp)
+        with tarfile.open(part, "w:gz") as t:
+            for full, arc in files:
+                t.add(full, arcname=arc)
+            for f in (SETTINGS_FILE, BRANCH_FILE):
+                if os.path.isfile(f):
+                    t.add(f, arcname=f"flux/{os.path.basename(f)}")
+        for _ in range(10):
+            name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-foundry.tar.gz"
+            path = os.path.join(BACKUP_DIR, name)
+            try:
+                os.link(part, path)  # link, not replace: a backup that took this name a moment ago is never overwritten
+                break
+            except FileExistsError:
+                time.sleep(1)
+        else:
+            return ["# WARN the backup could not be named; nothing was changed"]
+    except OSError as e:  # a full or read-only volume: a clean message, and no half archive left
+        return [f"# WARN the backup could not be written ({e.strerror or type(e).__name__}); nothing was changed"]
+    finally:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
     index = load_index()
     state = load_state()
     index[name] = {"time": int(time.time()), "why": why, "worlds": sorted({a.split("/")[1] for _, a in files}),
@@ -1317,8 +1376,14 @@ def cmd_do_restore(_args):
     if not BACKUP_NAME_RE.match(name) or not os.path.isfile(path):
         print(f"# WARN the backup to restore is gone: {name}")
         return
-    for line in make_backup(f"before restoring {name}", force=True):
+    safety = make_backup(f"before restoring {name}", force=True)
+    for line in safety:
         print(line)
+    if any(line.startswith("# WARN the backup could not") for line in safety):
+        # No safety copy, no restore: the worlds are untouched and the request is dropped (it would otherwise
+        # fail the same way at every start).
+        print(f"# WARN not restoring {name}: the safety backup of how things are now could not be made")
+        return
     tmp = tempfile.mkdtemp(dir=DATA_DIR, prefix=".flux-restore-")
     try:
         with tarfile.open(path) as t:
@@ -1340,7 +1405,10 @@ def cmd_do_restore(_args):
                 os.makedirs(SAVES_DIR, exist_ok=True)
                 shutil.move(os.path.join(restored, world), dest)
                 # The newest by mtime loads: a restored file keeps its original time, which is what ordered it.
-        for f in ("settings.json", "branch.json"):
+        # settings.json only: the branch is the owner's CURRENT choice (the Game Version tab). A backup made "before
+        # switching branch X to Y" is taken after the choice of Y was written, so restoring its branch.json would send
+        # the server to Y again, and the restore that a newer-save asks for would undo the switch back to X.
+        for f in ("settings.json",):
             src = os.path.join(tmp, "flux", f)
             if os.path.isfile(src):
                 shutil.copyfile(src, os.path.join(STATE_DIR, f))
@@ -1422,7 +1490,16 @@ def main(argv):
     if len(argv) < 2 or argv[1] not in COMMANDS:
         print(__doc__, file=sys.stderr)
         return 64
-    COMMANDS[argv[1]](argv[2:])
+    try:
+        COMMANDS[argv[1]](argv[2:])
+    except SystemExit:
+        raise
+    except OSError as e:  # a full, read-only or vanished volume: one JSON line the panel can show, not a traceback
+        out({"ok": False, "error": f"The server's files could not be read or written ({e.strerror or type(e).__name__}). Check the free space of the app's volume."})
+        return 1
+    except (RecursionError, ValueError, TypeError, KeyError) as e:
+        out({"ok": False, "error": f"The request could not be handled ({type(e).__name__})."})
+        return 1
     return 0
 
 
