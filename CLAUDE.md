@@ -53,7 +53,8 @@ A real-game test (~3.3 GB RAM idle) needs the install volume: see README "Measur
 - **Loading an older save overwrites the newer ones as the game goes on** (measured on 29455, 2026-12-04): after
   loading `_autosave_1` the next save went to `_autosave_2`; after a non-ring file (`togstart`) to `_autosave_0`. Any
   file name loads when it is the newest. `load-save` copies the pick aside at once (the restart's stop save may land on
-  that slot) and `do-load` backs up (kept) before putting it back as the newest.
+  that slot) and `do-load` backs up the world's WHOLE ring (kept, newest 3) before putting it back as the newest.
+  Found by the independent check: the usual 3-autosave backup missed the very slot the game overwrites next.
 - **A save the game cannot read** (`ERROR: Failed to load save file: world=W, save=F`): the game sits at the
   main menu, not listening, makes no new world and does not touch the files, and does NOT fall back to an
   older autosave. The watcher sets `needs-fix` (`fluxfoundry.py load-failed`), the supervisor kills the game

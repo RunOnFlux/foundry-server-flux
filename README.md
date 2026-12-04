@@ -141,7 +141,7 @@ the one that is proven.
 
 `flux-foundry status` (state, generation, world, ports, build, version, branch and wanted branch,
 `branchMismatch`, players via A2S, `loadFailed`, pending restart/restore), `settings` / `set-settings '<json>'`,
-`saves`, `use-world`, `load-save <world> <file>`, `new-world <name> [seed]`, `delete-world`, `delete-save <world> <file>`,
+`saves`, `use-world`, `load-save <world> <file> [modified]`, `new-world <name> [seed]`, `delete-world`, `delete-save <world> <file>`,
 `import-save <zip> <world>`, `export-save <world> <zip>`, `branch` / `set-branch <name>`, `players`, `backups`,
 `backup`, `restore <name>`, `restart`. States: `updating`, `starting`, `running`, `restarting`, `needs-fix`
 (message names what to change), `crashed`, `stopped`. The game log is `/mnt/foundry/server/flux-logs/current.log`;
@@ -165,7 +165,12 @@ stop budget, how a real client's co-op save imports (the file names of a manual 
 
 - 1.0.2: `load-save <world> <file>` plays from an older save of a world (any file of it, a manual save too): the file
   is copied aside at once, and the next start takes a kept backup of the newer saves, puts the copy back and makes it
-  the newest. `saves` says `loadSave` (the panel's Load buttons) and `loadPending`; a restore drops a pending load.
+  the newest. An optional third word is the file's time as the panel showed it: a ring slot saved again since is
+  refused. The backup before a load holds that world's WHOLE ring (the slot the game writes next is newer than
+  the pick); the newest 3 of them are kept. `saves` also says `lastLoad` (made or not, and why, matched by `asked`).
+  A `load-save` that arrives while a load is applied waits for the next start; `use-world` and `new-world` drop a
+  pending load. `saves` says `loadSave` (the
+  panel's Load buttons) and `loadPending`; a restore drops a pending load.
 - 1.0.1: a stop while the Wine prefix is being made no longer leaves a broken prefix (it is checked by a marker and
   made again; the stop is handled at once); restoring a backup keeps the branch you chose now (it brings back worlds
   and settings, not the branch); a password is never written to a log; a text over its limit, or a password with a

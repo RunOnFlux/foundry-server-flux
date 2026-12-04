@@ -14,7 +14,7 @@
     flux-foundry new-world <name> [seed]   a NEW world (a new folder: nothing is ever overwritten)
     flux-foundry delete-world <name> delete a world that is not the one being played
     flux-foundry delete-save <world> <file>   delete ONE save file (a bad newest autosave: the one before it loads)
-    flux-foundry load-save <world> <file>     play from ONE save file of a world (an older autosave) from the next
+    flux-foundry load-save <world> <file> [modified]   play from ONE save file of a world (an older autosave) from the next
                                      start (the server is restarted now); a backup of the newer saves first
     flux-foundry import-save <zip> <world>    a save brought from elsewhere (the world folder of a co-op host,
                                      zipped) into a world that does not exist yet
@@ -119,6 +119,8 @@ SETTLE_SECONDS = 5
 SETTLED_SECONDS = 15
 # The autosaves a backup keeps per world (the ring has five; a restore needs the newest good one).
 BACKUP_AUTOSAVES = 3
+# The kept backups made before loading an older save (the newer saves): the newest few stay, older ones rotate away.
+LOAD_BACKUPS_KEPT = 3
 
 WORLD_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38}[A-Za-z0-9_-])?$")
 SAVE_FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_. -]{0,119}$")
@@ -898,7 +900,8 @@ def running_world():
 def cmd_saves(_args):
     # loadSave: this image takes `load-save` (1.0.2+); the panel shows its Load buttons only when it is there.
     out({"worlds": list_worlds(), "active": active_world(), "running": running_world(),
-         "loadFailed": load_state().get("loadFailed"), "loadSave": True, "loadPending": _load_pending()})
+         "loadFailed": load_state().get("loadFailed"), "loadSave": True, "loadPending": _load_pending(),
+         "lastLoad": load_state().get("lastLoad")})
 
 
 def cmd_use_world(args):
@@ -909,6 +912,7 @@ def cmd_use_world(args):
     if real is None:
         fail("That world does not exist. Make it with new-world, or import a save into it.")
     name = real
+    _drop_load()  # a save picked to load before is not what the owner wants played now
     settings = load_settings()
     settings["server_world_name"] = name
     write_json(SETTINGS_FILE, settings)
@@ -921,6 +925,7 @@ def cmd_new_world(args):
         fail("a world name is 1 to 40 letters, digits, dots, dashes or underscores")
     if existing_world(name) is not None:
         fail("A world with that name already exists (names are not case sensitive). A new world always gets a new name: nothing is overwritten.")
+    _drop_load()  # a save picked to load before is not what the owner wants played now
     settings = load_settings()
     settings["server_world_name"] = name
     seed = None
@@ -999,7 +1004,7 @@ def cmd_load_save(args):
       - at the next start, with the game stopped, `do-load` takes a forced backup ("before loading ...", kept: it
         holds the stop save and the newer autosaves), puts the copy back under its own name and makes it the newest."""
     if len(args) < 2:
-        fail("usage: load-save <world> <file>", 64)
+        fail("usage: load-save <world> <file> [modified]", 64)
     name, f = world_name(args[0]), os.path.basename(args[1])
     if name is None or not SAVE_FILE_RE.match(f):
         fail("that is not a world and a save file")
@@ -1012,6 +1017,15 @@ def cmd_load_save(args):
         fail("That save file does not exist.")
     if os.path.getsize(p) < SAVE_MIN_BYTES:
         fail("That file is too small to be a save.")
+    # The ring reuses its file names: the panel sends the time it showed, and a file saved again since is refused
+    # (it would load a later point than the one picked).
+    if len(args) > 2 and args[2] != "":
+        try:
+            seen = int(float(args[2]))
+        except ValueError:
+            fail("modified is a time in seconds")
+        if abs(int(os.path.getmtime(p)) - seen) > 2:
+            fail("The game has saved into that file again since the list was read. Refresh the list and pick again.")
     if os.path.exists(RESTORE_FILE):
         fail("A backup restore is waiting for the next start. Let it finish first, then pick the save.")
     files = world_files(name)
@@ -1030,7 +1044,8 @@ def cmd_load_save(args):
     except OSError:
         shutil.rmtree(LOAD_STAGE, ignore_errors=True)
         raise
-    write_json(LOAD_FILE, {"world": name, "file": f, "asked": int(time.time())})
+    asked = int(time.time() * 1000)
+    write_json(LOAD_FILE, {"world": name, "file": f, "asked": asked})
     settings = load_settings()
     settings["server_world_name"] = name
     write_json(SETTINGS_FILE, settings)
@@ -1039,55 +1054,80 @@ def cmd_load_save(args):
     if running and not os.path.exists(RESTART_MARKER):
         with open(RESTART_MARKER, "w", encoding="utf-8") as fh:
             fh.write(f"requested: load {name}/{f}\nnotbefore=0\n")
-    out({"ok": True, "world": name, "file": f, "restarting": running, "restartNeeded": not running})
+    out({"ok": True, "world": name, "file": f, "asked": asked, "restarting": running, "restartNeeded": not running})
+
+
+def _note_load(pending, ok, why=""):
+    """What the last load did, for the panel (`saves` -> lastLoad): it matches it to its own request by `asked`."""
+    state = load_state()
+    state["lastLoad"] = {"world": pending.get("world"), "file": pending.get("file"), "asked": pending.get("asked"),
+                         "ok": ok, "why": why, "time": int(time.time())}
+    write_json(STATE_FILE, state)
 
 
 def cmd_do_load(_args):
-    pending = _load_pending()
-    if pending is None:
+    pending = read_json(LOAD_FILE)
+    if not (isinstance(pending, dict) and pending.get("world") and pending.get("file")):
         _drop_load()
         return
-    f = os.path.basename(str(pending["file"]))
-    staged = os.path.join(LOAD_STAGE, f)
-    name = existing_world(world_name(str(pending["world"])) or "")
+    # The request and its copy are taken over first: a load-save that arrives while this runs (the backup of a big
+    # world takes a while) stages its own and waits for the next start, instead of both being lost.
+    mine = f"{LOAD_STAGE}.applying-{os.getpid()}"
+    shutil.rmtree(mine, ignore_errors=True)
+    try:
+        os.rename(LOAD_STAGE, mine)
+    except OSError:
+        pass
     try:
         os.remove(LOAD_FILE)
     except OSError:
         pass
+    try:
+        _apply_load(pending, mine)
+    finally:
+        shutil.rmtree(mine, ignore_errors=True)
+
+
+def _apply_load(pending, stage):
+    f = os.path.basename(str(pending["file"]))
+    staged = os.path.join(stage, f)
+    name = existing_world(world_name(str(pending["world"])) or "")
     if name is None or not SAVE_FILE_RE.match(f) or not os.path.isfile(staged):
         print(f"# WARN the save to load is gone: {pending['world']}/{f}")
-        _drop_load()
+        _note_load(pending, False, "gone")
         return
-    safety = make_backup(f"before loading {name}/{f}", force=True)
+    safety = make_backup(f"before loading {name}/{f}", force=True, whole=name)
     for line in safety:
         print(line)
     if any(line.startswith("# WARN the backup could not") for line in safety):
         # No safety copy, no load: the newer saves would be overwritten by the game with nothing to go back to.
         print(f"# WARN not loading {name}/{f}: the backup of the newer saves could not be made")
-        _drop_load()
+        _note_load(pending, False, "backup")
         return
     d = world_dir(name)
     target = os.path.join(d, f)
+    tmp = os.path.join(d, ".flux-load.part")
     try:
         # Newer than every file there, even one dated in the future: the game loads the newest by modification time.
         stamp = max([r["modified"] for r in world_files(name)] + [time.time()]) + 2
-        tmp = os.path.join(d, ".flux-load.part")
         shutil.copyfile(staged, tmp)
         os.utime(tmp, (stamp, stamp))
         os.chmod(tmp, 0o666)
         os.replace(tmp, target)
+        # The world to play, unless the owner chose another one since (use-world / new-world drop the load, but a
+        # load-save of another world staged meanwhile is the next start's business).
         settings = load_settings()
         settings["server_world_name"] = name
         write_json(SETTINGS_FILE, settings)
         print(f"# loading {name}/{f} (the newer saves are in the backup)")
+        _note_load(pending, True)
     except OSError as e:
         try:
-            os.remove(os.path.join(d, ".flux-load.part"))
+            os.remove(tmp)
         except OSError:
             pass
         print(f"# WARN the save {name}/{f} could not be put in place ({e.strerror or type(e).__name__}); the world is untouched")
-    finally:
-        _drop_load()
+        _note_load(pending, False, "copy")
 
 
 def cmd_load_failed(args):
@@ -1370,13 +1410,25 @@ def list_backups():
 def prune_backups(keep):
     """The newest `keep` are kept, plus every one marked keep (made before a restore or a delete),
     plus the newest made while the server was up: a crash loop that backs up on every start can
-    never rotate the last good world away."""
+    never rotate the last good world away. Of the kept ones made before loading an older save only the newest
+    LOAD_BACKUPS_KEPT stay: Load is clicked again and again, and each one is a whole world (~200 MB for a big one)."""
     rows = list_backups()
     index = load_index()
     kept = 0
+    loads = 0
     good_seen = False
     for row in rows:
         meta = index.get(row["name"], {})
+        if meta.get("keep") and str(meta.get("why", "")).startswith("before loading"):
+            loads += 1
+            if loads <= LOAD_BACKUPS_KEPT:
+                continue
+            try:
+                os.remove(os.path.join(BACKUP_DIR, row["name"]))
+            except OSError:
+                pass
+            index.pop(row["name"], None)
+            continue
         if meta.get("keep"):
             continue
         if not good_seen and meta.get("good"):
@@ -1392,7 +1444,7 @@ def prune_backups(keep):
     write_json(BACKUP_INDEX, index)
 
 
-def backup_files(settle=True):
+def backup_files(settle=True, whole=None):
     """[(path, arcname)]: per world the newest BACKUP_AUTOSAVES settled autosaves and every other file. `settle` skips
     a file written in the last SETTLED_SECONDS (the game may be writing it): a FORCED backup (before a restore, a
     branch switch, a delete) is made with the server stopped or the file named, and the newest save is exactly what
@@ -1405,17 +1457,19 @@ def backup_files(settle=True):
             (autos if AUTOSAVE_RE.match(f["name"]) else others).append(f)
         settled = [f for f in autos if not settle or now - f["modified"] >= SETTLED_SECONDS]
         # Nothing settled yet (the server has just saved): take what there is rather than nothing.
-        for f in (settled or autos)[:BACKUP_AUTOSAVES] + others:
+        # `whole`: every autosave of that world (before a load: the game then writes over the newer ones one by one).
+        limit = None if same_world(world["world"], whole) else BACKUP_AUTOSAVES
+        for f in (settled or autos)[:limit] + others:
             picked.append((os.path.join(world_dir(world["world"]), f["name"]), f"save/{world['world']}/{f['name']}"))
     return picked
 
 
-def make_backup(why, force=False):
+def make_backup(why, force=False, whole=None):
     """Returns the notes. Skipped when there is nothing to back up, or the newest is younger
     than FLUX_BACKUP_MIN_AGE_MINUTES (unless forced)."""
     # A forced backup skips the settle rule only while the game is not running: with the server up a file
     # written seconds ago may be half written (a restore loads the newest by mtime).
-    files = backup_files(settle=not force or running_world() is not None)
+    files = backup_files(settle=not force or running_world() is not None, whole=whole)
     if not files:
         return ["# backup skipped: nothing saved yet"]
     min_age = env_int("FLUX_BACKUP_MIN_AGE_MINUTES", 60) * 60

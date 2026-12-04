@@ -257,7 +257,8 @@ p = sys.argv[1] + "/flux/state.json"; s = json.load(open(p)); s["world"] = sys.a
 PY
 check "load-save refuses the newest of the world in play" "1" "$(status fnd load-save Lsv _autosave_2)"
 rm -f "${tmp}/restart-marker"
-check "load-save takes an older one" "True" "$(fnd load-save lsv _autosave_0 | jget ok)"
+check "load-save refuses a file saved again since the panel read it" "1" "$(status fnd load-save Lsv _autosave_0 "$(( $(date -d '2026-12-01 10:00' +%s) - 60 ))")"
+check "load-save takes an older one (with the time the panel showed)" "True" "$(fnd load-save lsv _autosave_0 "$(date -d '2026-12-01 10:00' +%s)" | jget ok)"
 check "and asks a running server to restart" "1" "$(grep -c 'requested: load Lsv/_autosave_0' "${tmp}/restart-marker")"
 rm -f "${tmp}/restart-marker"
 check "and the world becomes the configured one" "Lsv" "$(fnd settings | jget config.server_world_name)"
@@ -272,8 +273,42 @@ check "do-load puts the picked save back" "${picked}" "$(md5sum <"${L}/_autosave
 check "as the newest of the world, even over a file dated in the future" "_autosave_0" "$(fnd saves | python3 -c 'import json,sys;print([x for x in json.load(sys.stdin)["worlds"] if x["world"]=="Lsv"][0]["newest"])')"
 check "after a kept backup holding the stop save" "${stopsave}" "$(b="$(fnd backups | python3 -c 'import json,sys;print([b for b in json.load(sys.stdin)["backups"] if b["why"]=="before loading Lsv/_autosave_0"][0]["name"])')"; tar -xzOf "${data}/flux/backups/${b}" save/Lsv/_autosave_0 | md5sum)"
 check "nothing is pending afterwards" "None" "$(fnd status | jget loadPending)"
+check "saves says the last load was made, with the request's id" "True" "$(fnd saves | jget lastLoad.ok)"
 check "no staged copy is left" "1" "$(status test -e "${data}/flux/load-pending")"
 check "do-load with nothing pending is quiet" "" "$(fnd do-load 2>&1)"
+for i in 1 2 3 4; do fnd backup "before loading Lsv/x${i}" force >/dev/null 2>&1; sleep 1; done
+check "only the newest 3 backups made before a load are kept" "3" "$(fnd backups | python3 -c 'import json,sys;print(sum(b["why"].startswith("before loading") for b in json.load(sys.stdin)["backups"]))')"
+check "the other kept ones stay" "1" "$(fnd backups | python3 -c 'import json,sys;print(int(any(b["why"].startswith("before deleting") for b in json.load(sys.stdin)["backups"])))')"
+# A full ring: the backup before a load holds EVERY autosave of that world (the next one written over is newer than the pick).
+F="${w}/Full"
+mkdir -p "${F}"
+for i in 0 1 2 3 4; do head -c 5000 /dev/urandom >"${F}/_autosave_${i}"; touch -d "2026-12-01 1${i}:00" "${F}/_autosave_${i}"; done
+fnd load-save Full _autosave_1 >/dev/null
+fnd do-load >/dev/null 2>&1
+check "the backup before a load holds the whole ring of that world" "5" "$(b="$(fnd backups | python3 -c 'import json,sys;print([b for b in json.load(sys.stdin)["backups"] if b["why"]=="before loading Full/_autosave_1"][0]["name"])')"; tar -tzf "${data}/flux/backups/${b}" | grep -c '^save/Full/_autosave_')"
+# A load-save that arrives while do-load runs is kept for the next start, not lost with the first.
+fnd load-save Full _autosave_0 >/dev/null
+python3 - "${data}" "${PWD}/scripts" >/dev/null 2>&1 <<'PY'
+import os, sys, json, subprocess
+data, scripts = sys.argv[1], sys.argv[2]
+os.environ.update(FLUX_DATA_DIR=data, FLUX_SERVER_DIR=os.path.dirname(data) + "/server", FLUX_RESTART_MARKER=os.path.dirname(data) + "/restart-marker")
+sys.path.insert(0, scripts)
+sys.argv = ["fluxfoundry.py"]
+import fluxfoundry as ff
+real = ff.make_backup
+def slow(*a, **k):
+    subprocess.run([sys.executable, scripts + "/fluxfoundry.py", "load-save", "Full", "_autosave_2"], check=True, capture_output=True)
+    return real(*a, **k)
+ff.make_backup = slow
+ff.cmd_do_load([])
+PY
+check "a load asked during do-load stays pending" "_autosave_2" "$(fnd status | jget loadPending.file)"
+check "with its own copy" "0" "$(status test -f "${data}/flux/load-pending/_autosave_2")"
+check "and the first load was made" "True" "$(fnd saves | jget lastLoad.ok)"
+check "use-world drops a pending load" "None" "$(fnd use-world Full >/dev/null; fnd status | jget loadPending)"
+check "and its copy" "1" "$(status test -e "${data}/flux/load-pending")"
+rm -rf "${F}"
+fnd use-world Lsv >/dev/null
 check "a non-ring save (a manual one) can be picked too" "True" "$(fnd load-save Lsv togstart | jget ok)"
 fnd restore "$(fnd backups | python3 -c 'import json,sys;print(json.load(sys.stdin)["backups"][0]["name"])')" >/dev/null
 check "a restore drops a pending load (it would land on the restored world)" "None" "$(fnd status | jget loadPending)"
@@ -283,6 +318,7 @@ fnd load-save Lsv togstart >/dev/null
 rm -rf "${L}"
 check "a world deleted before the start: do-load warns and drops it" "1" "$(fnd do-load 2>&1 | grep -c 'WARN the save to load is gone')"
 check "and leaves nothing pending" "None" "$(fnd status | jget loadPending)"
+check "and tells the panel the load was not made" "False gone" "$(fnd saves | python3 -c 'import json,sys;l=json.load(sys.stdin)["lastLoad"];print(l["ok"],l["why"])')"
 fnd use-world Alpha >/dev/null
 
 # load-failed: the state names what to do.
