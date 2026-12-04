@@ -323,6 +323,22 @@ check "restore restarts the running server" "True" "$(flux-foundry restore "${ba
 check "and the files are back" "0" "$(status wait_for '[ "$(fstatus "d[\"generation\"]")" -gt "${gen_r}" ] && test -f ${persist}/save/Alpha/${victim} && [ "$(fstatus "d[\"state\"]")" = running ]' 30)"
 check "a safety backup was made before the restore" "1" "$(flux-foundry backups | python3 -c 'import json,sys;print(int(any(b["why"].startswith("before restoring") for b in json.load(sys.stdin)["backups"])))')"
 
+# Load an older save from the panel. The picked file is copied aside at once: the restart's stop save goes to the
+# next ring slot, which in a full ring is the OLDEST file, the very one picked here.
+wait_for '[ "$(fstatus "d[\"state\"]")" = running ]' 20
+for f in "${persist}"/save/Alpha/*; do touch -d '-3 minutes' "${f}"; done
+oldest="$(find "${persist}/save/Alpha" -maxdepth 1 -type f -printf '%T@ %f\n' | sort -n | head -1 | cut -d' ' -f2)"
+touch -d '-4 minutes' "${persist}/save/Alpha/${oldest}"
+picked_sum="$(md5sum <"${persist}/save/Alpha/${oldest}")"
+# shellcheck disable=SC2034  # read by the eval-ed wait_for below
+gen_l="$(fstatus 'd["generation"]')"
+check "load-save restarts the running server" "True" "$(flux-foundry load-save Alpha "${oldest}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["restarting"])')"
+check "and the game loads the picked save" "0" "$(status wait_for '[ "$(fstatus "d[\"generation\"]")" -gt "${gen_l}" ] && [ "$(fstatus "d[\"state\"]")" = running ]' 30)"
+check "the log names it" "1" "$(grep 'Loading existing dedicated server save file' /tmp/entry.log | tail -1 | grep -c "Alpha: ${oldest}\.")"
+check "with the content it had when picked" "${picked_sum}" "$(md5sum <"${persist}/save/Alpha/${oldest}")"
+check "a kept backup holds the newer saves" "1" "$(flux-foundry backups | python3 -c 'import json,sys;print(int(any(b["why"]=="before loading Alpha/'"${oldest}"'" and b["keep"] for b in json.load(sys.stdin)["backups"])))')"
+check "nothing is left pending" "None" "$(fstatus 'd["loadPending"]')"
+
 # An unreadable newest save: the game sits at the menu. Nothing new is saved, the state says what to do,
 # and deleting that one file lets the one before it load.
 wait_for '[ "$(fstatus "d[\"state\"]")" = running ]' 20

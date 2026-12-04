@@ -401,6 +401,8 @@ start_generation() {
 
   # A restore the panel asked for, before anything reads the settings, then a backup of what is there.
   while IFS= read -r line; do flux_log "restore: ${line#\# }"; done < <(foundry do-restore 2>&1)
+  # A save picked in the panel (an older autosave): a kept backup of the newer saves, then that file made the newest.
+  while IFS= read -r line; do flux_log "load: ${line#\# }"; done < <(foundry do-load 2>&1)
   backup_world "start"
 
   # app.cfg and the branch come first: the branch decides what the update step installs.
@@ -421,13 +423,13 @@ start_generation() {
   # steam_appid.txt and app.cfg again: a fresh install may have replaced the server folder's contents, and a setting
   # saved in the panel while the download ran is picked up here. A restart the panel asked for during that time is
   # therefore already satisfied: left standing it would restart this server a second time as soon as it is up
-  # (unless it was a restore, which only the next start can apply).
+  # (unless it was a restore or a picked save, which only the next start can apply).
   foundry apply >/dev/null 2>&1
   # A branch chosen in the panel during the download is NOT satisfied (the install above is the old branch):
   # its restart marker stays so the next start installs it.
   now_wanted="$(foundry wanted-branch)"
   now_wanted="${now_wanted:-public}"
-  if [ ! -f "${FLUX_STATE_DIR}/restore-pending.json" ] && [ "${now_wanted}" = "${UPDATED_WANTED-${now_wanted}}" ]; then
+  if [ ! -f "${FLUX_STATE_DIR}/restore-pending.json" ] && [ ! -f "${FLUX_STATE_DIR}/load-pending.json" ] && [ "${now_wanted}" = "${UPDATED_WANTED-${now_wanted}}" ]; then
     rm -f "${FLUX_RESTART_MARKER}"
   fi
 

@@ -14,6 +14,8 @@
     flux-foundry new-world <name> [seed]   a NEW world (a new folder: nothing is ever overwritten)
     flux-foundry delete-world <name> delete a world that is not the one being played
     flux-foundry delete-save <world> <file>   delete ONE save file (a bad newest autosave: the one before it loads)
+    flux-foundry load-save <world> <file>     play from ONE save file of a world (an older autosave) from the next
+                                     start (the server is restarted now); a backup of the newer saves first
     flux-foundry import-save <zip> <world>    a save brought from elsewhere (the world folder of a co-op host,
                                      zipped) into a world that does not exist yet
     flux-foundry export-save <world> <out>    a world as one .zip (what import-save takes back)
@@ -27,6 +29,7 @@
     fluxfoundry.py backup <why> [force]  make a backup (the supervisor); skipped when the newest is
                                      younger than FLUX_BACKUP_MIN_AGE_MINUTES unless forced
     fluxfoundry.py do-restore        apply a pending restore (the supervisor, before a start)
+    fluxfoundry.py do-load           apply a pending load-save (the supervisor, before a start)
     fluxfoundry.py note <key> [value]    a field of flux/state.json (nextRestart, updateWaiting, ...)
     fluxfoundry.py wanted-branch     the branch to install (the env or the panel), "public" when none
     fluxfoundry.py note-branches name=build ...   the branches Steam offered at the last update step
@@ -87,6 +90,8 @@ ENV_APPLIED_FILE = os.path.join(STATE_DIR, "env-applied.json")
 BACKUP_DIR = os.environ.get("FLUX_BACKUP_DIR", os.path.join(STATE_DIR, "backups"))
 BACKUP_INDEX = os.path.join(BACKUP_DIR, "index.json")
 RESTORE_FILE = os.path.join(STATE_DIR, "restore-pending.json")
+LOAD_FILE = os.path.join(STATE_DIR, "load-pending.json")
+LOAD_STAGE = os.path.join(STATE_DIR, "load-pending")
 UPDATE_TARGET_FILE = os.path.join(STATE_DIR, "update-target.json")
 UPDATE_FAILED_FILE = os.path.join(STATE_DIR, "update-failed.json")
 UPDATE_FAILED_SKIP = 6 * 3600
@@ -891,8 +896,9 @@ def running_world():
 
 
 def cmd_saves(_args):
+    # loadSave: this image takes `load-save` (1.0.2+); the panel shows its Load buttons only when it is there.
     out({"worlds": list_worlds(), "active": active_world(), "running": running_world(),
-         "loadFailed": load_state().get("loadFailed")})
+         "loadFailed": load_state().get("loadFailed"), "loadSave": True, "loadPending": _load_pending()})
 
 
 def cmd_use_world(args):
@@ -965,6 +971,123 @@ def cmd_delete_save(args):
         state_data.pop("loadFailed", None)
         write_json(STATE_FILE, state_data)
     out({"ok": True, "world": name, "file": f, "restartNeeded": True})
+
+
+def _load_pending():
+    pending = read_json(LOAD_FILE)
+    if isinstance(pending, dict) and pending.get("world") and pending.get("file"):
+        return {"world": pending["world"], "file": pending["file"]}
+    return None
+
+
+def _drop_load():
+    for p in (LOAD_FILE,):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    shutil.rmtree(LOAD_STAGE, ignore_errors=True)
+
+
+def cmd_load_save(args):
+    """Play from ONE save file of a world from the next start. The game loads the newest file by modification time
+    (any name: a manual save like `togstart` too) and then keeps saving into the ring AFTER the slot it loaded
+    (measured on 29455: `_autosave_1` loaded, next save `_autosave_2`; a non-ring file loaded, next save
+    `_autosave_0`), so the newer saves are overwritten one by one as the game goes on. Hence:
+      - the file is COPIED aside now (the restart's own stop save goes into the next ring slot, which may be the very
+        file picked: it must not be lost before it is put back);
+      - at the next start, with the game stopped, `do-load` takes a forced backup ("before loading ...", kept: it
+        holds the stop save and the newer autosaves), puts the copy back under its own name and makes it the newest."""
+    if len(args) < 2:
+        fail("usage: load-save <world> <file>", 64)
+    name, f = world_name(args[0]), os.path.basename(args[1])
+    if name is None or not SAVE_FILE_RE.match(f):
+        fail("that is not a world and a save file")
+    real = existing_world(name)
+    if real is None:
+        fail("That world does not exist.")
+    name = real
+    p = os.path.join(world_dir(name), f)
+    if not os.path.isfile(p):
+        fail("That save file does not exist.")
+    if os.path.getsize(p) < SAVE_MIN_BYTES:
+        fail("That file is too small to be a save.")
+    if os.path.exists(RESTORE_FILE):
+        fail("A backup restore is waiting for the next start. Let it finish first, then pick the save.")
+    files = world_files(name)
+    playing = same_world(name, running_world())
+    if playing and files and files[0]["name"] == f:
+        fail("That is the newest save: the server already plays from it. Pick an older one.")
+    if playing and time.time() - os.path.getmtime(p) < SETTLED_SECONDS:
+        fail("The game has just written that file. Try again in a few seconds.")
+    # The copy is made first and renamed into place: a full volume leaves no half file to put back later.
+    shutil.rmtree(LOAD_STAGE, ignore_errors=True)
+    os.makedirs(LOAD_STAGE, exist_ok=True)
+    part = os.path.join(LOAD_STAGE, ".part")
+    try:
+        shutil.copyfile(p, part)
+        os.rename(part, os.path.join(LOAD_STAGE, f))
+    except OSError:
+        shutil.rmtree(LOAD_STAGE, ignore_errors=True)
+        raise
+    write_json(LOAD_FILE, {"world": name, "file": f, "asked": int(time.time())})
+    settings = load_settings()
+    settings["server_world_name"] = name
+    write_json(SETTINGS_FILE, settings)
+    state = load_state()
+    running = state.get("state") in ("running", "starting", "updating", "needs-fix")
+    if running and not os.path.exists(RESTART_MARKER):
+        with open(RESTART_MARKER, "w", encoding="utf-8") as fh:
+            fh.write(f"requested: load {name}/{f}\nnotbefore=0\n")
+    out({"ok": True, "world": name, "file": f, "restarting": running, "restartNeeded": not running})
+
+
+def cmd_do_load(_args):
+    pending = _load_pending()
+    if pending is None:
+        _drop_load()
+        return
+    f = os.path.basename(str(pending["file"]))
+    staged = os.path.join(LOAD_STAGE, f)
+    name = existing_world(world_name(str(pending["world"])) or "")
+    try:
+        os.remove(LOAD_FILE)
+    except OSError:
+        pass
+    if name is None or not SAVE_FILE_RE.match(f) or not os.path.isfile(staged):
+        print(f"# WARN the save to load is gone: {pending['world']}/{f}")
+        _drop_load()
+        return
+    safety = make_backup(f"before loading {name}/{f}", force=True)
+    for line in safety:
+        print(line)
+    if any(line.startswith("# WARN the backup could not") for line in safety):
+        # No safety copy, no load: the newer saves would be overwritten by the game with nothing to go back to.
+        print(f"# WARN not loading {name}/{f}: the backup of the newer saves could not be made")
+        _drop_load()
+        return
+    d = world_dir(name)
+    target = os.path.join(d, f)
+    try:
+        # Newer than every file there, even one dated in the future: the game loads the newest by modification time.
+        stamp = max([r["modified"] for r in world_files(name)] + [time.time()]) + 2
+        tmp = os.path.join(d, ".flux-load.part")
+        shutil.copyfile(staged, tmp)
+        os.utime(tmp, (stamp, stamp))
+        os.chmod(tmp, 0o666)
+        os.replace(tmp, target)
+        settings = load_settings()
+        settings["server_world_name"] = name
+        write_json(SETTINGS_FILE, settings)
+        print(f"# loading {name}/{f} (the newer saves are in the backup)")
+    except OSError as e:
+        try:
+            os.remove(os.path.join(d, ".flux-load.part"))
+        except OSError:
+            pass
+        print(f"# WARN the save {name}/{f} could not be put in place ({e.strerror or type(e).__name__}); the world is untouched")
+    finally:
+        _drop_load()
 
 
 def cmd_load_failed(args):
@@ -1201,6 +1324,7 @@ def cmd_status(_args):
         "loadFailed": state.get("loadFailed"),
         "restartPending": os.path.exists(RESTART_MARKER),
         "restorePending": os.path.exists(RESTORE_FILE),
+        "loadPending": _load_pending(),
         "lastBackup": (list_backups() or [{}])[0].get("time"),
     }
     out(result)
@@ -1354,6 +1478,8 @@ def cmd_restore(args):
     name = os.path.basename(args[0]) if args else ""
     if not BACKUP_NAME_RE.match(name) or not os.path.isfile(os.path.join(BACKUP_DIR, name)):
         fail("No such backup.")
+    # A restore replaces whole worlds: a save picked to load before it would land on top of the restored world.
+    _drop_load()
     write_json(RESTORE_FILE, {"name": name, "asked": int(time.time())})
     state = load_state()
     running = state.get("state") in ("running", "starting", "updating", "needs-fix")
@@ -1481,6 +1607,7 @@ COMMANDS = {
     "branch": cmd_branch, "set-branch": cmd_set_branch, "wanted-branch": cmd_wanted_branch,
     "note-branches": cmd_note_branches, "restart": cmd_restart, "backups": cmd_backups,
     "restore": cmd_restore, "backup": cmd_backup, "do-restore": cmd_do_restore,
+    "load-save": cmd_load_save, "do-load": cmd_do_load,
     "update-target": cmd_update_target, "update-check": cmd_update_check,
     "update-skip": cmd_update_skip, "players": cmd_players,
 }

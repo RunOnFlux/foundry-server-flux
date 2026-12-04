@@ -207,6 +207,7 @@ touch -d '2026-12-01 10:00' "${w}/Alpha/_autosave_0"
 touch -d '2026-12-01 11:00' "${w}/Alpha/_autosave_1"
 head -c 3000 /dev/zero >"${w}/Beta/_autosave_3"
 check "saves lists the worlds" "Alpha Beta" "$(fnd saves | python3 -c 'import json,sys;print(" ".join(x["world"] for x in json.load(sys.stdin)["worlds"]))')"
+check "saves says this image takes load-save" "True" "$(fnd saves | jget loadSave)"
 check "and the newest save of each, by mtime" "_autosave_1" "$(fnd saves | python3 -c 'import json,sys;print(json.load(sys.stdin)["worlds"][0]["newest"])')"
 check "use-world refuses a world that does not exist" "1" "$(status fnd use-world Nope)"
 check "use-world switches" "Alpha" "$(fnd use-world Alpha >/dev/null; fnd settings | jget config.server_world_name)"
@@ -233,6 +234,56 @@ check "and the older one is now the newest" "_autosave_0" "$(fnd saves | python3
 check "a safety backup was made first" "1" "$(fnd backups | python3 -c 'import json,sys;print(int(any(b["why"].startswith("before deleting") for b in json.load(sys.stdin)["backups"])))')"
 check "delete-save refuses a path" "1" "$(status fnd delete-save Alpha ../../x)"
 fnd state stopped >/dev/null
+
+# load-save: play from an older save. Copied aside at once (the restart's stop save may land on that very slot),
+# put back as the newest at the next start, after a kept backup of the newer saves.
+L="${w}/Lsv"
+mkdir -p "${L}"
+for i in 0 1 2; do head -c 5000 /dev/urandom >"${L}/_autosave_${i}"; done
+head -c 5000 /dev/urandom >"${L}/togstart"
+touch -d '2026-12-01 09:00' "${L}/togstart"
+touch -d '2026-12-01 10:00' "${L}/_autosave_0"
+touch -d '2026-12-01 11:00' "${L}/_autosave_1"
+touch -d '2099-01-01 12:00' "${L}/_autosave_2"
+picked="$(md5sum <"${L}/_autosave_0")"
+fnd use-world Alpha >/dev/null
+check "load-save refuses a world that does not exist" "1" "$(status fnd load-save Nope _autosave_0)"
+check "load-save refuses a file that does not exist" "1" "$(status fnd load-save Lsv _autosave_9)"
+check "load-save refuses a path" "1" "$(status fnd load-save Lsv ../../x)"
+fnd state running >/dev/null
+python3 - "${data}" Lsv <<'PY'
+import json, sys
+p = sys.argv[1] + "/flux/state.json"; s = json.load(open(p)); s["world"] = sys.argv[2]; json.dump(s, open(p, "w"))
+PY
+check "load-save refuses the newest of the world in play" "1" "$(status fnd load-save Lsv _autosave_2)"
+rm -f "${tmp}/restart-marker"
+check "load-save takes an older one" "True" "$(fnd load-save lsv _autosave_0 | jget ok)"
+check "and asks a running server to restart" "1" "$(grep -c 'requested: load Lsv/_autosave_0' "${tmp}/restart-marker")"
+rm -f "${tmp}/restart-marker"
+check "and the world becomes the configured one" "Lsv" "$(fnd settings | jget config.server_world_name)"
+check "status says what is pending" "_autosave_0" "$(fnd status | jget loadPending.file)"
+# The stop save of the restart overwrites the picked slot: the staged copy still holds the picked save.
+head -c 5000 /dev/urandom >"${L}/_autosave_0"
+touch -d '2099-01-01 13:00' "${L}/_autosave_0"
+stopsave="$(md5sum <"${L}/_autosave_0")"
+fnd state stopped >/dev/null
+fnd do-load >"${tmp}/load.out" 2>&1
+check "do-load puts the picked save back" "${picked}" "$(md5sum <"${L}/_autosave_0")"
+check "as the newest of the world, even over a file dated in the future" "_autosave_0" "$(fnd saves | python3 -c 'import json,sys;print([x for x in json.load(sys.stdin)["worlds"] if x["world"]=="Lsv"][0]["newest"])')"
+check "after a kept backup holding the stop save" "${stopsave}" "$(b="$(fnd backups | python3 -c 'import json,sys;print([b for b in json.load(sys.stdin)["backups"] if b["why"]=="before loading Lsv/_autosave_0"][0]["name"])')"; tar -xzOf "${data}/flux/backups/${b}" save/Lsv/_autosave_0 | md5sum)"
+check "nothing is pending afterwards" "None" "$(fnd status | jget loadPending)"
+check "no staged copy is left" "1" "$(status test -e "${data}/flux/load-pending")"
+check "do-load with nothing pending is quiet" "" "$(fnd do-load 2>&1)"
+check "a non-ring save (a manual one) can be picked too" "True" "$(fnd load-save Lsv togstart | jget ok)"
+fnd restore "$(fnd backups | python3 -c 'import json,sys;print(json.load(sys.stdin)["backups"][0]["name"])')" >/dev/null
+check "a restore drops a pending load (it would land on the restored world)" "None" "$(fnd status | jget loadPending)"
+check "load-save refuses while a restore waits" "1" "$(status fnd load-save Lsv togstart)"
+rm -f "${data}/flux/restore-pending.json"
+fnd load-save Lsv togstart >/dev/null
+rm -rf "${L}"
+check "a world deleted before the start: do-load warns and drops it" "1" "$(fnd do-load 2>&1 | grep -c 'WARN the save to load is gone')"
+check "and leaves nothing pending" "None" "$(fnd status | jget loadPending)"
+fnd use-world Alpha >/dev/null
 
 # load-failed: the state names what to do.
 fnd load-failed Alpha _autosave_0 >/dev/null

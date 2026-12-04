@@ -92,6 +92,14 @@ archive's order of saves but not its times (an uploader east of UTC would keep t
 server's own saves for hours): they end just before now. It unpacks beside and renames into place, so a bad zip
 leaves nothing behind.
 
+**Playing from an older save** (`load-save`). The game loads the newest file by modification time whatever its name
+(measured on 29455: a manual save named `togstart` loads too, the log says `Loading existing dedicated server save
+file from World W: F.`), and then saves into the ring AFTER the slot it loaded: `_autosave_1` loaded, the next save
+went to `_autosave_2` (over a newer one); a non-ring file loaded, the next went to `_autosave_0`. So the newer saves
+are overwritten one by one as the game goes on. The restart's own stop save goes to the next slot too, which in a
+full ring is the oldest file, the one a player most likely picks. Hence the copy aside at request time, and the
+forced, kept backup ("before loading W/F") with the game stopped, which holds that stop save and the newer autosaves.
+
 **A save the game cannot read.** The game logs `ERROR: Failed to load save file: world=W, save=F` and sits at
 its main menu, not listening. It starts no new world, touches no file, and does not try an older autosave
 either. The supervisor sets `needs-fix` (the message says what to do and the status has `loadFailed`), kills
@@ -133,7 +141,7 @@ the one that is proven.
 
 `flux-foundry status` (state, generation, world, ports, build, version, branch and wanted branch,
 `branchMismatch`, players via A2S, `loadFailed`, pending restart/restore), `settings` / `set-settings '<json>'`,
-`saves`, `use-world`, `new-world <name> [seed]`, `delete-world`, `delete-save <world> <file>`,
+`saves`, `use-world`, `load-save <world> <file>`, `new-world <name> [seed]`, `delete-world`, `delete-save <world> <file>`,
 `import-save <zip> <world>`, `export-save <world> <zip>`, `branch` / `set-branch <name>`, `players`, `backups`,
 `backup`, `restore <name>`, `restart`. States: `updating`, `starting`, `running`, `restarting`, `needs-fix`
 (message names what to change), `crashed`, `stopped`. The game log is `/mnt/foundry/server/flux-logs/current.log`;
@@ -155,6 +163,9 @@ stop budget, how a real client's co-op save imports (the file names of a manual 
 
 ## Versions
 
+- 1.0.2: `load-save <world> <file>` plays from an older save of a world (any file of it, a manual save too): the file
+  is copied aside at once, and the next start takes a kept backup of the newer saves, puts the copy back and makes it
+  the newest. `saves` says `loadSave` (the panel's Load buttons) and `loadPending`; a restore drops a pending load.
 - 1.0.1: a stop while the Wine prefix is being made no longer leaves a broken prefix (it is checked by a marker and
   made again; the stop is handled at once); restoring a backup keeps the branch you chose now (it brings back worlds
   and settings, not the branch); a password is never written to a log; a text over its limit, or a password with a
