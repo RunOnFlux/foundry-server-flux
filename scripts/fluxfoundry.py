@@ -121,6 +121,12 @@ SETTLED_SECONDS = 15
 BACKUP_AUTOSAVES = 3
 # The kept backups made before loading an older save (the newer saves): the newest few stay, older ones rotate away.
 LOAD_BACKUPS_KEPT = 3
+# Before a load, the world as it was left (its newest file, the restart's stop save) is kept IN the world under its own
+# name, so the save list offers it back with one click: the picked file may reuse the very ring name the stop save went
+# to, and then the list shows that name with the old content (a customer's "the world I left is gone", 2026-12-04).
+LEFT_PREFIX = "before_load_"
+LEFT_RE = re.compile(r"^before_load_\d{8}_\d{4,6}$")
+LEFT_SAVES_KEPT = 2
 
 WORLD_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38}[A-Za-z0-9_-])?$")
 SAVE_FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_. -]{0,119}$")
@@ -899,8 +905,9 @@ def running_world():
 
 def cmd_saves(_args):
     # loadSave: this image takes `load-save` (1.0.2+); the panel shows its Load buttons only when it is there.
+    # keepsLeft (1.0.3+): a load keeps the world as it was left in the list (`before_load_...`); the panel says so.
     out({"worlds": list_worlds(), "active": active_world(), "running": running_world(),
-         "loadFailed": load_state().get("loadFailed"), "loadSave": True, "loadPending": _load_pending(),
+         "loadFailed": load_state().get("loadFailed"), "loadSave": True, "keepsLeft": True, "loadPending": _load_pending(),
          "lastLoad": load_state().get("lastLoad")})
 
 
@@ -1057,11 +1064,48 @@ def cmd_load_save(args):
     out({"ok": True, "world": name, "file": f, "asked": asked, "restarting": running, "restartNeeded": not running})
 
 
-def _note_load(pending, ok, why=""):
+def _keep_left(name, d):
+    """Copies the world's newest file (the state being left: the restart's stop save) to `before_load_<UTC time>`,
+    keeping its own time, so it sits in the save list just below the file being loaded. None when there is nothing."""
+    files = world_files(name)
+    if not files:
+        return None
+    newest = files[0]
+    base = LEFT_PREFIX + time.strftime("%Y%m%d_%H%M", time.gmtime())
+    left = base
+    if os.path.exists(os.path.join(d, left)):
+        left = LEFT_PREFIX + time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    out_path = os.path.join(d, left)
+    part = os.path.join(d, ".flux-left.part")
+    try:
+        shutil.copyfile(os.path.join(d, newest["name"]), part)
+        os.utime(part, (newest["modified"], newest["modified"]))
+        os.chmod(part, 0o666)
+        os.replace(part, out_path)
+    except OSError:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    return left
+
+
+def _prune_left(name, d):
+    """Only the newest LEFT_SAVES_KEPT `before_load_` files stay (each is a whole world; the backups hold older ones)."""
+    lefts = [r for r in world_files(name) if LEFT_RE.match(r["name"])]
+    for r in lefts[LEFT_SAVES_KEPT:]:
+        try:
+            os.remove(os.path.join(d, r["name"]))
+        except OSError:
+            pass
+
+
+def _note_load(pending, ok, why="", left=None):
     """What the last load did, for the panel (`saves` -> lastLoad): it matches it to its own request by `asked`."""
     state = load_state()
     state["lastLoad"] = {"world": pending.get("world"), "file": pending.get("file"), "asked": pending.get("asked"),
-                         "ok": ok, "why": why, "time": int(time.time())}
+                         "ok": ok, "why": why, "left": left, "time": int(time.time())}
     write_json(STATE_FILE, state)
 
 
@@ -1107,6 +1151,11 @@ def _apply_load(pending, stage):
     d = world_dir(name)
     target = os.path.join(d, f)
     tmp = os.path.join(d, ".flux-load.part")
+    left = None
+    try:
+        left = _keep_left(name, d)
+    except OSError as e:  # the backup holds it all the same; the load goes on
+        print(f"# WARN the world as it was left could not be kept in the list ({e.strerror or type(e).__name__}); it is in the backup")
     try:
         # Newer than every file there, even one dated in the future: the game loads the newest by modification time.
         stamp = max([r["modified"] for r in world_files(name)] + [time.time()]) + 2
@@ -1114,13 +1163,14 @@ def _apply_load(pending, stage):
         os.utime(tmp, (stamp, stamp))
         os.chmod(tmp, 0o666)
         os.replace(tmp, target)
+        _prune_left(name, d)
         # The world to play, unless the owner chose another one since (use-world / new-world drop the load, but a
         # load-save of another world staged meanwhile is the next start's business).
         settings = load_settings()
         settings["server_world_name"] = name
         write_json(SETTINGS_FILE, settings)
-        print(f"# loading {name}/{f} (the newer saves are in the backup)")
-        _note_load(pending, True)
+        print(f"# loading {name}/{f} (the newer saves are in the backup" + (f"; the world as it was left is {left})" if left else ")"))
+        _note_load(pending, True, left=left)
     except OSError as e:
         try:
             os.remove(tmp)

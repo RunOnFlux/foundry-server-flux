@@ -163,6 +163,10 @@ stop budget, how a real client's co-op save imports (the file names of a manual 
 
 ## Versions
 
+- 1.0.3: before a load the world as it was left (its newest file, the restart's stop save) is also kept IN the world as
+  `before_load_<UTC date>_<HHMM>`, so the save list offers it back with one Load (the picked file can reuse the ring
+  name the stop save went to, and the list then showed that name with the old content). The newest 2 stay per world;
+  `lastLoad.left` names it, `saves.keepsLeft` tells the panel.
 - 1.0.2: `load-save <world> <file>` plays from an older save of a world (any file of it, a manual save too): the file
   is copied aside at once, and the next start takes a kept backup of the newer saves, puts the copy back and makes it
   the newest. An optional third word is the file's time as the panel showed it: a ring slot saved again since is

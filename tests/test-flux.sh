@@ -208,6 +208,7 @@ touch -d '2026-12-01 11:00' "${w}/Alpha/_autosave_1"
 head -c 3000 /dev/zero >"${w}/Beta/_autosave_3"
 check "saves lists the worlds" "Alpha Beta" "$(fnd saves | python3 -c 'import json,sys;print(" ".join(x["world"] for x in json.load(sys.stdin)["worlds"]))')"
 check "saves says this image takes load-save" "True" "$(fnd saves | jget loadSave)"
+check "and keeps the world as it was left" "True" "$(fnd saves | jget keepsLeft)"
 check "and the newest save of each, by mtime" "_autosave_1" "$(fnd saves | python3 -c 'import json,sys;print(json.load(sys.stdin)["worlds"][0]["newest"])')"
 check "use-world refuses a world that does not exist" "1" "$(status fnd use-world Nope)"
 check "use-world switches" "Alpha" "$(fnd use-world Alpha >/dev/null; fnd settings | jget config.server_world_name)"
@@ -271,6 +272,9 @@ fnd state stopped >/dev/null
 fnd do-load >"${tmp}/load.out" 2>&1
 check "do-load puts the picked save back" "${picked}" "$(md5sum <"${L}/_autosave_0")"
 check "as the newest of the world, even over a file dated in the future" "_autosave_0" "$(fnd saves | python3 -c 'import json,sys;print([x for x in json.load(sys.stdin)["worlds"] if x["world"]=="Lsv"][0]["newest"])')"
+check "the world as it was left (the stop save) stays in the list under its own name" "${stopsave}" "$(cat "${L}"/before_load_* | md5sum)"
+check "just below the loaded file, with the stop save's own time" "before_load_" "$(fnd saves | python3 -c 'import json,sys;w=[x for x in json.load(sys.stdin)["worlds"] if x["world"]=="Lsv"][0];print(w["files"][1]["name"][:12])')"
+check "and lastLoad names it" "before_load_" "$(fnd saves | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastLoad"]["left"][:12])')"
 check "after a kept backup holding the stop save" "${stopsave}" "$(b="$(fnd backups | python3 -c 'import json,sys;print([b for b in json.load(sys.stdin)["backups"] if b["why"]=="before loading Lsv/_autosave_0"][0]["name"])')"; tar -xzOf "${data}/flux/backups/${b}" save/Lsv/_autosave_0 | md5sum)"
 check "nothing is pending afterwards" "None" "$(fnd status | jget loadPending)"
 check "saves says the last load was made, with the request's id" "True" "$(fnd saves | jget lastLoad.ok)"
@@ -309,6 +313,12 @@ check "use-world drops a pending load" "None" "$(fnd use-world Full >/dev/null; 
 check "and its copy" "1" "$(status test -e "${data}/flux/load-pending")"
 rm -rf "${F}"
 fnd use-world Lsv >/dev/null
+# Only the newest 2 kept-left files stay per world.
+for i in 1 2 3; do head -c 5000 /dev/urandom >"${L}/before_load_2026120${i}_1000"; touch -d "2026-12-0${i} 10:00" "${L}/before_load_2026120${i}_1000"; done
+fnd load-save Lsv _autosave_1 >/dev/null
+fnd do-load >/dev/null 2>&1
+check "only the newest 2 kept-left files stay" "2" "$(find "${L}" -maxdepth 1 -name 'before_load_*' | wc -l)"
+check "the two kept are the newest (both made today, the old dated ones went)" "2" "$(find "${L}" -maxdepth 1 -name "before_load_$(date -u +%Y%m%d)_*" | wc -l)"
 check "a non-ring save (a manual one) can be picked too" "True" "$(fnd load-save Lsv togstart | jget ok)"
 fnd restore "$(fnd backups | python3 -c 'import json,sys;print(json.load(sys.stdin)["backups"][0]["name"])')" >/dev/null
 check "a restore drops a pending load (it would land on the restored world)" "None" "$(fnd status | jget loadPending)"

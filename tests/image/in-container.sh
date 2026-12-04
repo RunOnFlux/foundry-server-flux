@@ -338,6 +338,7 @@ check "the log names it" "1" "$(grep 'Loading existing dedicated server save fil
 check "with the content it had when picked" "${picked_sum}" "$(md5sum <"${persist}/save/Alpha/${oldest}")"
 check "a kept backup holds the newer saves" "1" "$(flux-foundry backups | python3 -c 'import json,sys;print(int(any(b["why"]=="before loading Alpha/'"${oldest}"'" and b["keep"] for b in json.load(sys.stdin)["backups"])))')"
 check "nothing is left pending" "None" "$(fstatus 'd["loadPending"]')"
+check "the world as it was left stays in the list as before_load_" "1" "$(find "${persist}/save/Alpha" -maxdepth 1 -name 'before_load_*' | wc -l)"
 
 # An unreadable newest save: the game sits at the menu. Nothing new is saved, the state says what to do,
 # and deleting that one file lets the one before it load.
