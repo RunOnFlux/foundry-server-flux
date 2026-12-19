@@ -44,6 +44,12 @@ A real-game test (~3.3 GB RAM idle) needs the install volume: see README "Measur
   `BETANAME=experimental_update5` stayed on 0.6.0.26518. Pass `-beta` and the name as SEPARATE words
   (`flux_beta_args`), and check `flux_installed_branch` after the install.
 - **SteamCMD "Missing configuration"** on a fresh SteamCMD: `+app_info_update 1` and two `app_update`.
+- **Steam refuses an anonymous login the manifest of any build but the public one**, and SteamCMD needs the installed
+  build's manifest to update from it. So SteamCMD's `depotcache` is a link to `$FLUX_SERVER_DIR/flux-steam/depotcache`
+  (it lives as long as the install it describes). An update that still ends `state is 0x6` is retried once as a new
+  install over the files (the `appmanifest` kept as `.pre-fresh`, put back if it does not finish, a stop included; the
+  `-beta` words stay in the command). `validate` does not help: it starts from the same manifest. It needs room for the
+  download (1.3 GB) on top of the 2.4 GB install.
 - **The save is a RING**: `save/<world>/_autosave_0` to `_autosave_4`; each save goes to the next slot and a
   start loads the NEWEST BY MTIME. A new world is a new folder name: never wipe or reuse one.
 - **SIGINT saves in ~1 s** (`GameRoot.OnApplicationQuit`, then `Autosave created: <world>\_autosave_N`) but

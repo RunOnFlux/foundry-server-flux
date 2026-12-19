@@ -12,6 +12,10 @@ reference only.
 
 - SteamCMD update of the Windows build on every start (anonymous), from the **branch the owner chose**
   (`public`, `experimental_...`, `legacy_...`), retried with `validate`, verified against the appmanifest.
+  SteamCMD's depot cache is kept on the install volume (`flux-steam/depotcache`): it holds the installed build's
+  manifest, which an update starts from and which Steam refuses an anonymous login once a newer build is public. An
+  update that still ends `state is 0x6` is done once as a new install over the installed files (about 1.3 GB of
+  download on top of the 2.4 GB install).
 - `app.cfg` written from the environment and the hub's panel.
 - **Saves on stop inside Docker's 10 s** (see "The stop"). It never sends that stop to a server that is still
   loading or that failed to load.

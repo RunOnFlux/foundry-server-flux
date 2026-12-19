@@ -32,6 +32,10 @@ FLUX_STEAM_APP="${FLUX_STEAM_APP:-2915550}"
 # The game's own (client) App ID, which the server looks for in steam_appid.txt (Channel 3's
 # FoundryDedicatedServerLauncher.bat writes it there and in SteamAppId).
 FLUX_GAME_APP_ID="${FLUX_GAME_APP_ID:-983870}"
+# SteamCMD's own folder: logs/content_log.txt says why an update job failed where its console does
+# not (update_server links its depotcache/ to the install volume).
+FLUX_STEAM_HOME="${FLUX_STEAM_HOME:-${HOME:-/root}/.local/share/Steam}"
+FLUX_STEAM_CONTENT_LOG="${FLUX_STEAM_CONTENT_LOG:-${FLUX_STEAM_HOME}/logs/content_log.txt}"
 FLUX_RESTART_MARKER="${FLUX_RESTART_MARKER:-/tmp/flux-restart-requested}"
 FLUX_DISPLAY="${FLUX_DISPLAY:-:99}"
 # How the running server is found. Under this Wine (10.0 TKG) the game process's command line is
@@ -216,6 +220,21 @@ flux_prune() {
 flux_installed_build() {
   [ -f "$1" ] || return 0
   awk -F'"' '$2 == "buildid" { print $4; exit }' "$1"
+}
+
+# $1 = a file. Prints its size in bytes, 0 when it does not exist.
+flux_file_size() {
+  if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi
+}
+
+# stdin = lines of SteamCMD's content log, $1 = the app. True when Steam refused the request code
+# for one of the app's depot manifests: the installed build's manifest is not in the depotcache, so
+# no update can succeed while appmanifest_<app>.acf names that build.
+flux_manifest_denied() {
+  awk -v app="BYldRequestDepotManifest(App: $1," '
+    index($0, app) && index($0, "Failed to get manifest request code, '"'"'Access Denied'"'"'") { found = 1 }
+    END { exit !found }
+  '
 }
 
 # $1 = a branch name. stdin = steamcmd +app_info_print output. Prints that branch's buildid. Only the

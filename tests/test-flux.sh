@@ -53,6 +53,16 @@ check "prune keeps the newest" "c d" "$(flux_files_to_prune 2 a b c d | tr '\n' 
 check "marker notbefore" "123" "$(printf 'x\nnotbefore=123\n' >"${tmp}/m"; flux_marker_not_before "${tmp}/m")"
 check "marker without notbefore" "0" "$(printf 'x\n' >"${tmp}/m"; flux_marker_not_before "${tmp}/m")"
 
+# --- Steam: a refused manifest, the content log ------------------------------------------------
+denial="[2026-12-19 02:04:52] CDepotDownloadMgr::BYldRequestDepotManifest(App: 2915550, Depot: 2915551, Manifest: 992661325890226997, branch: ): Failed to get manifest request code, 'Access Denied'"
+check "a refused manifest of the app is seen" "0" "$(status flux_manifest_denied 2915550 <<<"${denial}")"
+check "one of another app is not" "1" "$(status flux_manifest_denied 228980 <<<"${denial}")"
+check "a failure without the refusal is not" "1" "$(status flux_manifest_denied 2915550 <<<"[x] AppID 2915550 update canceled : Failed downloading 1 manifests (No connection)")"
+check "an empty log is not" "1" "$(status flux_manifest_denied 2915550 </dev/null)"
+printf 'abc' >"${tmp}/sz"
+check "the size of a file" "3" "$(flux_file_size "${tmp}/sz")"
+check "the size of a missing file is 0" "0" "$(flux_file_size "${tmp}/none")"
+
 # --- Log noise ---------------------------------------------------------------------------------
 check "shader warnings are noise" "0" "$(status flux_noise <<<"WARNING: Shader Unsupported: 'Hidden/X' - All subshaders removed")"
 check "blank lines are noise" "0" "$(status flux_noise <<<"   ")"

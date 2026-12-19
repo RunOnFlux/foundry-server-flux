@@ -159,12 +159,12 @@ ensure_prefix() {
 }
 
 update_server() {
-  local attempt validate steam_home wanted installed offered name build names manifest beta=() sw
+  local attempt validate steam_home wanted installed offered name build names manifest beta=() sw fresh=0 seen refused
   # SteamCMD's depotcache onto the INSTALL volume (local to the node, never synced). It holds the manifests of
   # the installed build, which the NEXT update needs and which Steam refuses to an anonymous login once a build
   # is old; in the container's own layer they are lost on every redeploy and the first update after it fails
-  # with "state is 0x6 after update job" (Icarus, Rust, DST). The fresh-install fallback of those images is
-  # not ported here yet.
+  # with "state is 0x6 after update job" (Icarus, Rust, DST). When they are missing anyway, the fallback below
+  # installs over the files once.
   steam_home="${HOME:-/root}/.local/share/Steam"
   mkdir -p "${s}/flux-steam/depotcache" "${steam_home}"
   if [ ! -L "${steam_home}/depotcache" ]; then
@@ -177,6 +177,8 @@ update_server() {
     flux_log "SKIP_UPDATE is set: not updating the server files"
     return 0
   fi
+  # A stop in the middle of a fresh install leaves the old build's record only as .pre-fresh.
+  [ ! -f "${manifest}" ] && [ -f "${manifest}.pre-fresh" ] && [ -f "${s}/${FLUX_GAME_EXE}" ] && cp -f "${manifest}.pre-fresh" "${manifest}"
   foundry state updating "Downloading the server from Steam"
   unset UPDATED_WANTED
 
@@ -217,11 +219,12 @@ update_server() {
   # install that is actually broken fails the first attempt, and every retry validates.
   validate=""
   for attempt in 1 2 3 4 5; do
-    [ "${terminating}" = "1" ] && return 2
+    [ "${terminating}" = "1" ] && break
     # app_info_update + a second app_update: SteamCMD answers "Missing configuration" to a first
     # app_update of this app on a fresh SteamCMD (measured 2026-10-18 and 2026-12-01), and stops there.
     # The beta words are SEPARATE arguments: `+app_update "2915550 -beta x"` as ONE string installs the PUBLIC
     # build and says "fully installed" (measured 2026-12-01).
+    seen="$(flux_file_size "${FLUX_STEAM_CONTENT_LOG}")"
     # shellcheck disable=SC2086  # validate is "" or "validate"
     steamcmd +@sSteamCmdForcePlatformType windows +force_install_dir "${s}" +login anonymous \
       +app_info_update 1 +app_update "${FLUX_STEAM_APP}" "${beta[@]}" +app_update "${FLUX_STEAM_APP}" "${beta[@]}" ${validate} +quit \
@@ -231,23 +234,38 @@ update_server() {
     # "fully installed" after a download, "already up to date" otherwise.
     if [ -f "${s}/${FLUX_GAME_EXE}" ] && grep -qE "fully installed|already up to date" /tmp/steamcmd.log; then
       if [ "${installed:-public}" = "${wanted}" ]; then
+        rm -f "${manifest}.pre-fresh"
         flux_log "server build $(flux_installed_build "${manifest}") (branch ${installed:-public}, version $(cat "${s}/version.txt" 2>/dev/null))"
         return 0
       fi
       flux_log "WARN Steam installed branch '${installed:-public}', not the '${wanted}' that was asked for (attempt ${attempt}/5)"
     fi
-    [ "${terminating}" = "1" ] && return 2
-    if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log; then
-      # Steam will not hand an old build's manifests to an anonymous login: neither a retry nor `validate`
-      # gets past it. Start what is installed instead of four more attempts.
-      flux_log "WARN Steam no longer serves the installed build's manifests (state is 0x6): not retrying"
-      break
+    [ "${terminating}" = "1" ] && break
+    if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log && [ "${fresh}" = "0" ] && [ -f "${manifest}" ]; then
+      # An update from build A to B needs A's depot manifests (the depotcache, kept on this volume above). When
+      # they are gone Steam does not hand an old manifest to an anonymous login, and neither a retry nor
+      # `validate` gets past it: only an install over the top without A's record does (the branch words stay
+      # in the command). Once per update.
+      refused=""
+      if tail -c +"$((seen + 1))" "${FLUX_STEAM_CONTENT_LOG}" 2>/dev/null | flux_manifest_denied "${FLUX_STEAM_APP}"; then
+        refused=" (Steam refused the manifest of build $(flux_installed_build "${manifest}"))"
+      fi
+      fresh=1
+      validate=""
+      [ -f "${manifest}.pre-fresh" ] || cp -f "${manifest}" "${manifest}.pre-fresh"
+      rm -rf "${manifest}" "${s}/steamapps/downloading" "${s}/steamapps/temp"
+      flux_log "WARN the installed build cannot be updated${refused}; updating as a new install over its files"
+    else
+      validate="validate"
     fi
-    validate="validate"
-    flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s with validate"
+    flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s${validate:+ with validate}"
     sleep 5 &
     wait $!
   done
+  # The install over the top did not finish: put the old build's record back, so the update watcher
+  # still knows which build is running.
+  [ "${fresh}" = "1" ] && [ -f "${manifest}.pre-fresh" ] && cp -f "${manifest}.pre-fresh" "${manifest}"
+  [ "${terminating}" = "1" ] && return 2
   if [ -f "${s}/${FLUX_GAME_EXE}" ]; then
     flux_log "WARN could not install branch '${wanted}' from Steam; starting the build already installed (branch $(flux_installed_branch "${manifest}"))"
     return 0

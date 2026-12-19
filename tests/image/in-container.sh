@@ -119,19 +119,31 @@ fi
 [ -n "${dir}" ] || exit 0
 echo "app_update beta=[${beta}]" >>/tmp/steamcmd-calls
 if [ -f /tmp/.slow ]; then sleep 60; exit 8; fi
-if [ -f /tmp/.fake-0x6 ]; then echo "Error! App '2915550' state is 0x6 after update job."; exit 8; fi
-mkdir -p "${dir}/steamapps"
-cp /opt/standin/FoundryDedicatedServer.exe "${dir}/FoundryDedicatedServer.exe"
+# Like SteamCMD: an installed build is updated from its manifest in the depot cache; without it the
+# manifest is asked of Steam, which refuses any build but the one being installed's public one.
 build=100
 [ "${beta}" = "experimental_update5" ] && build=200
 [ "${beta}" = "legacy_update_1" ] && build=50
+[ -f /tmp/standin-build ] && build="$(cat /tmp/standin-build)"
+acf="${dir}/steamapps/appmanifest_2915550.acf"
+steam="${HOME:-/root}/.local/share/Steam"
+installed="$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}" 2>/dev/null)"
+if [ -n "${installed}" ] && [ "${installed}" != "${build}" ] && [ ! -f "${steam}/depotcache/2915551_${installed}.manifest" ]; then
+  mkdir -p "${steam}/logs"
+  echo "[now] CDepotDownloadMgr::BYldRequestDepotManifest(App: 2915550, Depot: 2915551, Manifest: ${installed}, branch: ): Failed to get manifest request code, 'Access Denied'" >>"${steam}/logs/content_log.txt"
+  echo "Error! App '2915550' state is 0x6 after update job."
+  exit 8
+fi
+mkdir -p "${dir}/steamapps" "${steam}/depotcache"
+cp /opt/standin/FoundryDedicatedServer.exe "${dir}/FoundryDedicatedServer.exe"
+: >"${steam}/depotcache/2915551_${build}.manifest"
 if [ -n "${beta}" ] && [ "${beta}" != "public" ]; then
   printf '"AppState"\n{\n\t"buildid"\t\t"%s"\n\t"UserConfig"\n\t{\n\t\t"BetaKey"\t\t"%s"\n\t}\n}\n' "${build}" "${beta}" >"${dir}/steamapps/appmanifest_2915550.acf"
 else
   printf '"AppState"\n{\n\t"buildid"\t\t"%s"\n}\n' "${build}" >"${dir}/steamapps/appmanifest_2915550.acf"
 fi
 echo "0.6.0.${build}" >"${dir}/version.txt"
-if [ -f /tmp/.installed-${build} ]; then echo "Success! App '2915550' already up to date."; else touch /tmp/.installed-${build}; echo "Success! App '2915550' fully installed."; fi
+if [ "${installed}" = "${build}" ]; then echo "Success! App '2915550' already up to date."; else echo "Success! App '2915550' fully installed."; fi
 STUB
 cat >/opt/standin/FoundryDedicatedServer.exe <<'GAME'
 #!/usr/bin/env python3
@@ -415,17 +427,55 @@ check "inside Docker's 10 seconds although the game takes 6 after its save" "0" 
 check "and saves the world into a newer ring slot" "1" "$([ "$(newest_in "${persist}/save/Alpha")" != "${before}" ] && echo 1 || echo 0)"
 check "and says stopped" "stopped" "$(jget ${data}/flux/state.json 'd["state"]')"
 
-# Steam answers "state is 0x6" for an install that is there: not retried, the installed build starts.
+# Steam updates: the depot cache lives on the install volume, and an install whose manifest is gone is updated once as a new install.
+acf="/mnt/foundry/server/steamapps/appmanifest_2915550.acf"
+acfbuild() { awk -F'"' '$2 == "buildid" { print $4 }' "${acf}"; }
+start_once() { # $1 = the log: until the server runs, then a stop
+  /opt/flux/flux-entrypoint.sh >"$1" 2>&1 &
+  local pid=$!
+  wait_for 'grep -q "server is up" '"$1" 40
+  kill -TERM "${pid}"
+  wait_for '! kill -0 '"${pid}"' 2>/dev/null' 20
+}
 check "the depotcache is on the install volume" "/mnt/foundry/server/flux-steam/depotcache" "$(readlink "${HOME:-/root}/.local/share/Steam/depotcache")"
-: >/tmp/.fake-0x6
+check "with the installed build's manifest" "0" "$(status test -f /mnt/foundry/server/flux-steam/depotcache/2915551_100.manifest)"
+# A new container (SteamCMD's own folder starts empty) and a new build on Steam.
+rm -rf "${HOME:-/root}/.local/share/Steam/depotcache"
+echo 200 >/tmp/standin-build
 : >/tmp/steamcmd-calls
-/opt/flux/flux-entrypoint.sh >/tmp/entry6.log 2>&1 &
-entry6=$!
-check "a 0x6 update starts the installed build" "0" "$(status wait_for 'grep -q "starting the build already installed\|could not install branch" /tmp/entry6.log' 40)"
-check "after ONE steamcmd call, not five" "1" "$(grep -c 'app_update' /tmp/steamcmd-calls)"
-kill -TERM "${entry6}"
-wait_for '! kill -0 ${entry6} 2>/dev/null' 15
-rm -f /tmp/.fake-0x6
+start_once /tmp/entry7.log
+check "a new container updates from the kept cache" "200" "$(acfbuild)"
+check "in one app_update call" "1" "$(grep -c 'app_update' /tmp/steamcmd-calls)"
+# An install whose cache is gone: Steam refuses its manifest, and the update goes on without it.
+rm -f /mnt/foundry/server/flux-steam/depotcache/*
+echo 300 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry8.log
+check "an install without its cached manifest still updates" "300" "$(acfbuild)"
+check "on the second call" "2" "$(grep -c 'app_update' /tmp/steamcmd-calls)"
+check "which does not validate" "0" "$(grep -c validate /tmp/steamcmd-calls)"
+check "the log names the refused build" "1" "$(grep -c 'Steam refused the manifest of build 200' /tmp/entry8.log)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+# Steam refuses and the install over the top then fails: the install keeps its appmanifest.
+rm -f /mnt/foundry/server/flux-steam/depotcache/*
+echo 400 >/tmp/standin-build
+mv /usr/local/bin/steamcmd /usr/local/bin/steamcmd.real
+cat >/usr/local/bin/steamcmd <<'STUB'
+#!/bin/bash
+for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a"; done
+[ -n "${dir:-}" ] && [ ! -f "${dir}/steamapps/appmanifest_2915550.acf" ] && grep -q app_update <<<"$*" && { echo "Error! App '2915550' state is 0x202 after update job."; exit 8; }
+exec /usr/local/bin/steamcmd.real "$@"
+STUB
+chmod +x /usr/local/bin/steamcmd
+start_once /tmp/entry9.log
+check "a failed install over the top keeps the install's appmanifest" "300" "$(acfbuild)"
+check "and the server starts on it" "1" "$(grep -c 'starting the build already installed' /tmp/entry9.log)"
+# A container stopped in the middle of that install: the next start puts the old build's record back.
+mv "${acf}" "${acf}.pre-fresh"
+start_once /tmp/entry10.log
+check "a stop during the install over the top keeps the build's record" "300" "$(acfbuild)"
+mv -f /usr/local/bin/steamcmd.real /usr/local/bin/steamcmd
+rm -f /tmp/standin-build "${acf}.pre-fresh"
 
 # A stop while SteamCMD is still downloading: stopped, not a crash, quickly.
 : >/tmp/.slow
