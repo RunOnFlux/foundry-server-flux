@@ -167,6 +167,7 @@ stop budget, how a real client's co-op save imports (the file names of a manual 
 
 ## Versions
 
+- 1.0.4: game updates install again: SteamCMD's depotcache is kept on the install volume (`flux-steam/depotcache`), an update that ends `state is 0x6` (Steam refuses an old build's manifest to an anonymous login) is retried once as a new install over the files (the `appmanifest` kept as `.pre-fresh` and put back if it does not finish), and a stop in the middle of that install leaves the old build's record put back.
 - 1.0.3: before a load the world as it was left (its newest file, the restart's stop save) is also kept IN the world as
   `before_load_<UTC date>_<HHMM>`, so the save list offers it back with one Load (the picked file can reuse the ring
   name the stop save went to, and the list then showed that name with the old content). The newest 2 stay per world;

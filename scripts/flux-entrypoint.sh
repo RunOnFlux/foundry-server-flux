@@ -238,6 +238,10 @@ update_server() {
         flux_log "server build $(flux_installed_build "${manifest}") (branch ${installed:-public}, version $(cat "${s}/version.txt" 2>/dev/null))"
         return 0
       fi
+      # The install did finish: the appmanifest SteamCMD wrote now describes the files on disk, so the kept-aside
+      # record of the OLD build must not be put back over it at the end of the attempts.
+      rm -f "${manifest}.pre-fresh"
+      fresh=0
       flux_log "WARN Steam installed branch '${installed:-public}', not the '${wanted}' that was asked for (attempt ${attempt}/5)"
     fi
     [ "${terminating}" = "1" ] && break

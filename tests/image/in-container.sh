@@ -119,6 +119,7 @@ fi
 [ -n "${dir}" ] || exit 0
 echo "app_update beta=[${beta}]" >>/tmp/steamcmd-calls
 if [ -f /tmp/.slow ]; then sleep 60; exit 8; fi
+if [ -f /tmp/.fail-always ]; then echo "Error! failing on purpose"; exit 8; fi
 # Like SteamCMD: an installed build is updated from its manifest in the depot cache; without it the
 # manifest is asked of Steam, which refuses any build but the one being installed's public one.
 build=100
@@ -134,6 +135,7 @@ if [ -n "${installed}" ] && [ "${installed}" != "${build}" ] && [ ! -f "${steam}
   echo "Error! App '2915550' state is 0x6 after update job."
   exit 8
 fi
+[ -f /tmp/standin-wrong-branch ] && beta="$(cat /tmp/standin-wrong-branch)"
 mkdir -p "${dir}/steamapps" "${steam}/depotcache"
 cp /opt/standin/FoundryDedicatedServer.exe "${dir}/FoundryDedicatedServer.exe"
 : >"${steam}/depotcache/2915551_${build}.manifest"
@@ -477,6 +479,18 @@ check "a stop during the install over the top keeps the build's record" "300" "$
 mv -f /usr/local/bin/steamcmd.real /usr/local/bin/steamcmd
 rm -f /tmp/standin-build "${acf}.pre-fresh"
 
+# Steam refuses the old manifest, the install over the top FINISHES but on another branch than the one asked for: the
+# new appmanifest is the truth about the files, the old build's record must not be copied back over it.
+rm -f /mnt/foundry/server/flux-steam/depotcache/*
+echo 500 >/tmp/standin-build
+echo legacy_update_1 >/tmp/standin-wrong-branch
+: >/tmp/steamcmd-calls
+start_once /tmp/entry10b.log
+check "a finished install on another branch keeps its own appmanifest" "500" "$(acfbuild)"
+check "the wrong branch is said" "1" "$(grep -c "Steam installed branch 'legacy_update_1', not the 'public'" /tmp/entry10b.log | sed 's/^[2-9].*/1/;s/^[1-9][0-9].*/1/')"
+check "and no old record is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+rm -f /tmp/standin-build /tmp/standin-wrong-branch "${acf}.pre-fresh"
+
 # A stop while SteamCMD is still downloading: stopped, not a crash, quickly.
 : >/tmp/.slow
 /opt/flux/flux-entrypoint.sh >/tmp/entry5.log 2>&1 &
@@ -490,6 +504,22 @@ check "as stopped, not crashed" "stopped" "$(jget ${data}/flux/state.json 'd["st
 check "and not as an error" "0" "$(grep -c 'could not be prepared' /tmp/entry5.log)"
 pkill -f 'sleep 60' 2>/dev/null
 rm -f /tmp/.slow
+
+# A stop in the pause after the LAST attempt, game not installed: stopped (exit 0), not "could not install" (42).
+mv "${srv}/FoundryDedicatedServer.exe" /tmp/exe.aside
+: >/tmp/.fail-always
+: >/tmp/steamcmd-calls
+/opt/flux/flux-entrypoint.sh >/tmp/entryL.log 2>&1 &
+entryL=$!
+check "five attempts are made" "0" "$(status wait_for '[ "$(grep -c app_update /tmp/steamcmd-calls)" -ge 5 ]' 40)"
+sleep 1
+kill -TERM "${entryL}"
+check "a stop in the last pause ends the supervisor" "0" "$(status wait_for '! kill -0 ${entryL} 2>/dev/null' 10)"
+wait "${entryL}"
+check "with exit 0, not 42" "0" "$?"
+check "and not as an error" "0" "$(grep -c 'could not install the server\|could not be prepared' /tmp/entryL.log)"
+rm -f /tmp/.fail-always
+mv /tmp/exe.aside "${srv}/FoundryDedicatedServer.exe"
 
 # A branch Steam no longer offers (an experimental one that ended): public this time, said loudly.
 rm -f "${data}/flux/branch.json" "${data}/flux/env-applied.json"
